@@ -365,6 +365,15 @@ wheels = [
 ]
 
 [[package]]
+name = "colab-ssh"
+version = "0.3.27"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ae/4c/032806749be8c7cb1beb0615051e96280df9ff5dc7d1ba87ed29cea3b492/colab_ssh-0.3.27.tar.gz", hash = "sha256:21dcdbdc651cd820e2eebb54cf1193d1b505c17546c99ad7159fa693daa2f9da", size = 16387, upload-time = "2021-10-28T13:53:53.361Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ef/10/eca847b3ab100e9e8e312ecfc7296ba3f535e35bc51adf62a8d33e4658f2/colab_ssh-0.3.27-py3-none-any.whl", hash = "sha256:04032c47461527c256f66f412eb04b1d935596e29a66e71ce887680766d6def7", size = 26332, upload-time = "2021-10-28T13:53:52.15Z" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1490,6 +1499,7 @@ name = "nanochat"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "colab-ssh" },
     { name = "datasets" },
     { name = "fastapi" },
     { name = "ipykernel" },
@@ -1531,6 +1541,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "colab-ssh", specifier = ">=0.3.27" },
     { name = "datasets", specifier = ">=4.0.0" },
     { name = "fastapi", specifier = ">=0.117.1" },
     { name = "ipykernel", specifier = ">=7.1.0" },

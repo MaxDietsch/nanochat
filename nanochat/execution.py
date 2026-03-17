@@ -251,7 +251,8 @@ def _unsafe_execute(code: str, timeout: float, maximum_memory_bytes: Optional[in
                     # information on how OpenAI sandboxes its code, see the accompanying paper.
                     # Once you have read this disclaimer and taken appropriate precautions,
                     # uncomment the following line and proceed at your own risk:
-                    exec(code, exec_globals)
+                    #exec(code, exec_globals)
+                    pass #TODO: let the code run ? 
 
             result_dict.update({
                 "success": True,

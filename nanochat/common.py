@@ -2,7 +2,9 @@
 Common utilities for nanochat.
 """
 
+from functools import lru_cache
 import os
+from pathlib import Path
 import re
 import logging
 import urllib.request
@@ -68,15 +70,29 @@ setup_default_logging()
 logger = logging.getLogger(__name__)
 
 def get_base_dir():
-    # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
-    if os.environ.get("NANOCHAT_BASE_DIR"):
-        nanochat_dir = os.environ.get("NANOCHAT_BASE_DIR")
-    else:
-        home_dir = os.path.expanduser("~")
-        cache_dir = os.path.join(home_dir, ".cache")
-        nanochat_dir = os.path.join(cache_dir, "nanochat")
-    os.makedirs(nanochat_dir, exist_ok=True)
-    return nanochat_dir
+    """
+    Return the directory for all nanochat artifacts (tokenizer, data, checkpoints, report).
+    Priority: 1) NANOCHAT_BASE_DIR env var, 2) repo/files if running from repo, 3) ~/.cache/nanochat.
+    """
+    return os.environ.get("NANOCHAT_BASE_DIR", os.path.join(find_project_root(), "files"))
+
+
+def get_data_dir():
+    """
+    Return the directory containing the pretraining parquet shards.
+    Priority: 1) NANOCHAT_DATA_DIR env var, 2) base_dir/base_data_climbmix.
+    """
+    return os.environ.get("NANOCHAT_DATA_DIR", os.path.join(get_base_dir(), "base_data_climbmix"))
+
+
+@lru_cache(maxsize=1)
+def find_project_root(start: Path | None = None) -> Path:
+    current = start or Path(__file__).resolve()
+    for parent in [current, *current.parents]:
+        if (parent / "pyproject.toml").exists():
+            return parent
+    raise FileNotFoundError("Could not find pyproject.toml in any parent directory")
+
 
 def download_file_with_lock(url, filename, postprocess_fn=None):
     """

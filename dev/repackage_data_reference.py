@@ -27,6 +27,7 @@ import os
 import time
 
 from datasets import load_dataset
+from nanochat.common import get_base_dir
 import pyarrow.parquet as pq
 import pyarrow as pa
 
@@ -68,8 +69,8 @@ ds = ds.shuffle(seed=42)
 ndocs = len(ds) # total number of documents to process
 print(f"Total number of documents: {ndocs}")
 
-# Repackage into parquet files
-output_dir = f"/home/ubuntu/.cache/nanochat/base_data_{output_dirname}"
+# Repackage into parquet files (uses NANOCHAT_BASE_DIR or repo/files)
+output_dir = os.path.join(get_base_dir(), f"base_data_{output_dirname}")
 os.makedirs(output_dir, exist_ok=True)
 
 # Write to parquet files

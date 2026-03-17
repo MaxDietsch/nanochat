@@ -10,9 +10,10 @@
 # Think of this run as educational/fun demo, not something you should expect to work well.
 # You may also want to run this script manually and one by one, copy pasting commands into your terminal.
 
-# all the setup stuff
-export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
-mkdir -p $NANOCHAT_BASE_DIR
+# all the setup stuff (default store path: repo/files)
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$REPO_ROOT/files}"
+mkdir -p "$NANOCHAT_BASE_DIR"
 command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 [ -d ".venv" ] || uv venv
 uv sync --extra cpu
@@ -34,7 +35,7 @@ python -m scripts.base_train \
     --head-dim=64 \
     --window-pattern=L \
     --max-seq-len=512 \
-    --device-batch-size=32 \
+    --device-batch-size=64 \
     --total-batch-size=16384 \
     --eval-every=100 \
     --eval-tokens=524288 \

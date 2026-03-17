@@ -171,6 +171,13 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     k_sdpa = k_full.transpose(1, 2)
     v_sdpa = v_full.transpose(1, 2)
 
+    # SDPA requires Q, K, V to share a dtype. On CUDA, Engine allocates the KV cache as
+    # bf16 while the residual stream during autoregressive decode can stay fp32 (no autocast),
+    # so Q may be fp32 and cached K/V bf16 — align Q to the cache.
+    cache_dtype = k_sdpa.dtype
+    if q_sdpa.dtype != cache_dtype:
+        q_sdpa = q_sdpa.to(dtype=cache_dtype)
+
     enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
     y_sdpa = _sdpa_attention(q_sdpa, k_sdpa, v_sdpa, window_size, enable_gqa)
 
