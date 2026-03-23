@@ -1,0 +1,44 @@
+{
+    "TrainingJobName": "nanochat-base-pretrain-001",
+    "RoleArn": "arn:aws:iam::086771290543:role/nanochat-dietschmax",
+    "AlgorithmSpecification": {
+        "TrainingImage": "763104351884.dkr.ecr.eu-central-1.amazonaws.com/pytorch-training:2.3.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
+        "TrainingInputMode": "File",
+        "ContainerEntrypoint": [
+            "bash",
+            "-lc"
+        ],
+        "ContainerArguments": [
+            "export NANOCHAT_DATA_DIR=/opt/ml/input/data/train && export NANOCHAT_BASE_DIR=/opt/ml/checkpoints && export NANOCHAT_OUTPUT_DIR=/opt/ml/output/data && torchrun --standalone --nproc_per_node=$SM_NUM_GPUS -m scripts.base_train -- --run=sagemaker --model-tag=sm-run --depth=12 --core-metric-every=-1 --sample-every=-1"
+        ]
+    },
+    "ResourceConfig": {
+        "InstanceType": "ml.g6.12xlarge",
+        "InstanceCount": 1,
+        "VolumeSizeInGB": 100
+    },
+    "EnableManagedSpotTraining": true,
+    "StoppingCondition": {
+        "MaxRuntimeInSeconds": 28800,
+        "MaxWaitTimeInSeconds": 86400
+    },
+    "InputDataConfig": [
+        {
+            "ChannelName": "train",
+            "DataSource": {
+                "S3DataSource": {
+                    "S3DataType": "S3Prefix",
+                    "S3Uri": "s3://nanogpt-dietschmax-086771290543-eu-central-1-an/data/",
+                    "S3DataDistributionType": "FullyReplicated"
+                }
+            }
+        }
+    ],
+    "OutputDataConfig": {
+        "S3OutputPath": "s3://nanogpt-dietschmax-086771290543-eu-central-1-an/output/"
+    },
+    "CheckpointConfig": {
+        "S3Uri": "s3://nanogpt-dietschmax-086771290543-eu-central-1-an/checkpoints/",
+        "LocalPath": "/opt/ml/checkpoints"
+    }
+}

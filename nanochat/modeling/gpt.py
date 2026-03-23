@@ -1,30 +1,4 @@
-"""
-GPT model (rewrite, a lot simpler)
-Notable features:
-- rotary embeddings (and no positional embeddings)
-- QK norm
-- untied weights for token embedding and lm_head
-- relu^2 activation in MLP
-- norm after token embedding
-- no learnable params in rmsnorm
-- no bias in linear layers
-- Group-Query Attention (GQA) support for more efficient inference
-- Flash Attention 3 integration
-"""
-
-# Shape notation legend (used in inline comments throughout this file):
-#   B   = batch size
-#   T   = sequence length
-#   C   = n_embd  (embedding / residual stream dimension)
-#   H   = n_head  (number of query heads)
-#   Hkv = n_kv_head  (number of key/value heads; equals H when not using GQA)
-#   D   = head_dim = C // H
-#   V   = vocab_size
-#   V'  = padded_vocab_size  (rounded up for tensor-core alignment)
-#   S   = rotary_seq_len  (precomputed cache length = sequence_len * 10)
-
 from collections.abc import Iterator
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -32,180 +6,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE, get_dist_info, print0
-
-# Our custom Flash Attention module that automatically uses FA3 on Hopper+ and SDPA fallback elsewhere
-from nanochat.flash_attention import flash_attn
-from nanochat.optim import DistMuonAdamW, MuonAdamW
-
-
-@dataclass
-class GPTConfig:
-    sequence_len: int = 2048
-    vocab_size: int = 32768
-    n_layer: int = 12
-    n_head: int = 6  # number of query heads
-    n_kv_head: int = 6  # number of key/value heads (GQA)
-    n_embd: int = 768
-    # Sliding window attention pattern string, tiled across layers. Final layer always L.
-    # Characters: L=long (full context), S=short (half context)
-    # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
-    window_pattern: str = "SSSL"
+from nanochat.modeling.base_lm import BaseLM
+from nanochat.modeling.gpt_config import LegacyGPTConfig, has_ve
+from nanochat.modeling.gpt_layers import Block, LegacyMLP, Linear, MoE, norm
+from nanochat.train.optim import DistMuonAdamW, MuonAdamW
 
 
-def norm(x: torch.Tensor) -> torch.Tensor:
-    return F.rms_norm(x, (x.size(-1),))  # note that this will run in bf16, seems ok
-
-
-class Linear(nn.Linear):
-    """nn.Linear that casts weights to match input dtype in forward.
-    Replaces autocast: master weights stay fp32 for optimizer precision,
-    but matmuls run in the activation dtype (typically bf16 from embeddings)."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (*, C_in)  ->  (*, C_out)
-        return F.linear(x, self.weight.to(dtype=x.dtype))
-
-
-def has_ve(layer_idx: int, n_layer: int) -> bool:
-    """Returns True if GPT layer should have Value Embedding (alternating, last layer always included)."""
-    return layer_idx % 2 == (n_layer - 1) % 2
-
-
-def apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x: (B, T, H, D),  cos/sin: (1, T, 1, D//2)  ->  (B, T, H, D)
-    assert x.ndim == 4  # multihead attention
-    d = x.shape[3] // 2
-    x1, x2 = x[..., :d], x[..., d:]  # x1,x2: (B, T, H, D//2)  # split up last dim into two halves
-    y1 = x1 * cos + x2 * sin  # (B, T, H, D//2)  # rotate pairs of dims
-    y2 = x1 * (-sin) + x2 * cos  # (B, T, H, D//2)
-    return torch.cat([y1, y2], 3)  # (B, T, H, D)
-
-
-class CausalSelfAttention(nn.Module):
-    def __init__(self, config: GPTConfig, layer_idx: int) -> None:
-        super().__init__()
-        self.layer_idx = layer_idx
-        self.n_head = config.n_head
-        self.n_kv_head = config.n_kv_head
-        self.n_embd = config.n_embd
-        self.head_dim = self.n_embd // self.n_head
-        assert self.n_embd % self.n_head == 0
-        assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
-        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
-        self.ve_gate_channels = 12
-        self.ve_gate = (
-            Linear(self.ve_gate_channels, self.n_kv_head, bias=False)
-            if has_ve(layer_idx, config.n_layer)
-            else None
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        ve: torch.Tensor | None,
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
-        window_size: tuple[int, int],
-        kv_cache: Any,
-    ) -> torch.Tensor:
-        # x: (B, T, C),  ve: (B, T, Hkv*D) or None
-        # cos_sin: tuple of (1, T, 1, D//2) each,  window_size: (int, int),  kv_cache: KVCache or None
-        # ->  (B, T, C)
-        B, T, C = x.size()
-
-        # Project the input to get queries, keys, and values
-        # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)     # (B, T, H, D)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)  # (B, T, Hkv, D)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)  # (B, T, Hkv, D)
-
-        # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
-        if ve is not None:
-            ve = ve.view(B, T, self.n_kv_head, self.head_dim)  # (B, T, Hkv, D)
-            gate = 3 * torch.sigmoid(
-                self.ve_gate(x[..., : self.ve_gate_channels])
-            )  # (B, T, Hkv)  # range (0, 3)
-            v = v + gate.unsqueeze(-1) * ve  # (B, T, Hkv, D)
-
-        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)  # q: (B, T, H, D), k: (B, T, Hkv, D)
-        q, k = norm(q), norm(k)  # q: (B, T, H, D), k: (B, T, Hkv, D)  # QK norm
-        q = (
-            q * 1.15
-        )  # (B, T, H, D)  # sharper attention (split scale between Q and K), TODO think through better
-        k = k * 1.15  # (B, T, Hkv, D)
-
-        # Flash Attention (FA3 on Hopper+, PyTorch SDPA fallback elsewhere)
-        # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
-        if kv_cache is None:
-            # Training: causal attention with optional sliding window
-            y = flash_attn.flash_attn_func(
-                q, k, v, causal=True, window_size=window_size
-            )  # (B, T, H, D)
-        else:
-            # Inference: use flash_attn_with_kvcache which handles cache management
-            k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
-            y = flash_attn.flash_attn_with_kvcache(
-                q,
-                k_cache,
-                v_cache,
-                k=k,
-                v=v,
-                cache_seqlens=kv_cache.cache_seqlens,
-                causal=True,
-                window_size=window_size,
-            )  # (B, T, H, D)
-            # Advance position after last layer processes
-            if self.layer_idx == kv_cache.n_layers - 1:
-                kv_cache.advance(T)
-
-        # Re-assemble the heads and project back to residual stream
-        y = y.contiguous().view(B, T, -1)  # (B, T, C)  where C = H*D = n_embd
-        y = self.c_proj(y)                 # (B, T, C)
-        return y
-
-
-class MLP(nn.Module):
-    def __init__(self, config: GPTConfig) -> None:
-        super().__init__()
-        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, T, C)  ->  (B, T, C)
-        x = self.c_fc(x)         # (B, T, 4*C)
-        x = F.relu(x).square()   # (B, T, 4*C)
-        x = self.c_proj(x)       # (B, T, C)
-        return x
-
-
-class Block(nn.Module):
-    def __init__(self, config: GPTConfig, layer_idx: int) -> None:
-        super().__init__()
-        self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        ve: torch.Tensor | None,
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
-        window_size: tuple[int, int],
-        kv_cache: Any,
-    ) -> torch.Tensor:
-        # x: (B, T, C),  ve: (B, T, Hkv*D) or None
-        # cos_sin: tuple of (1, T, 1, D//2) each,  window_size: (int, int),  kv_cache: KVCache or None
-        # ->  (B, T, C)
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)  # (B, T, C)
-        x = x + self.mlp(norm(x))                                        # (B, T, C)
-        return x
-
-
-class GPT(nn.Module):
-    def __init__(self, config: GPTConfig, pad_vocab_size_to: int = 64) -> None:
+class LegacyGPT(BaseLM):
+    def __init__(self, config: LegacyGPTConfig, pad_vocab_size_to: int = 64) -> None:
         """
         NOTE a major footgun: this __init__ function runs in meta device context (!!)
         Therefore, any calculations inside here are shapes and dtypes only, no actual data.
@@ -300,6 +108,7 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight)  # projections are zero
+            # Standard MLP initialization
             torch.nn.init.uniform_(
                 block.mlp.c_fc.weight, -s * 0.5, s * 0.5
             )  # 0.5x init scale for c_fc
@@ -345,21 +154,23 @@ class GPT(nn.Module):
         if device is None:
             device = self.transformer.wte.weight.device
         # stride the channels
-        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)  # (D//2,)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))                             # (D//2,)
+        channel_range = torch.arange(
+            0, head_dim, 2, dtype=torch.float32, device=device
+        )  # (D//2,)
+        inv_freq = 1.0 / (base ** (channel_range / head_dim))  # (D//2,)
         # stride the time steps
-        t = torch.arange(seq_len, dtype=torch.float32, device=device)                     # (S,)
+        t = torch.arange(seq_len, dtype=torch.float32, device=device)  # (S,)
         # calculate the rotation frequencies at each (time, channel) pair
-        freqs = torch.outer(t, inv_freq)                                                   # (S, D//2)
-        cos, sin = freqs.cos(), freqs.sin()                                                # (S, D//2) each
-        cos, sin = cos.to(COMPUTE_DTYPE), sin.to(COMPUTE_DTYPE)                           # (S, D//2) each
+        freqs = torch.outer(t, inv_freq)  # (S, D//2)
+        cos, sin = freqs.cos(), freqs.sin()  # (S, D//2) each
+        cos, sin = cos.to(COMPUTE_DTYPE), sin.to(COMPUTE_DTYPE)  # (S, D//2) each
         cos, sin = (
             cos[None, :, None, :],
             sin[None, :, None, :],
         )  # (1, S, 1, D//2) each  # add batch and head dims for later broadcasting
         return cos, sin
 
-    def _compute_window_sizes(self, config: GPTConfig) -> list[tuple[int, int]]:
+    def _compute_window_sizes(self, config: LegacyGPTConfig) -> list[tuple[int, int]]:
         """
         Compute per-layer window sizes for sliding window attention.
 
@@ -473,7 +284,35 @@ class GPT(nn.Module):
         ddp, rank, local_rank, world_size = get_dist_info()
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        matrix_params: list[nn.Parameter] = []
+        gate_params: list[nn.Parameter] = []
+        for block in self.transformer.h:
+            # Attention (Muon)
+            matrix_params.extend(
+                [
+                    block.attn.c_q.weight,
+                    block.attn.c_k.weight,
+                    block.attn.c_v.weight,
+                    block.attn.c_proj.weight,
+                ]
+            )
+            if block.attn.ve_gate is not None:
+                gate_params.append(block.attn.ve_gate.weight)
+            # FFN: dense MLP or MoE (all linear weights use Muon)
+            mlp = block.mlp
+            if isinstance(mlp, LegacyMLP):
+                matrix_params.extend([mlp.c_fc.weight, mlp.c_proj.weight])
+            else:
+                assert isinstance(mlp, MoE)
+                matrix_params.append(mlp.gate.weight)
+                for expert in mlp.experts:
+                    matrix_params.extend(
+                        [
+                            expert.gate_proj.weight,
+                            expert.up_proj.weight,
+                            expert.down_proj.weight,
+                        ]
+                    )
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
@@ -483,7 +322,7 @@ class GPT(nn.Module):
             embedding_params
         ) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(
             x0_params
-        )
+        ) + len(gate_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -535,6 +374,18 @@ class GPT(nn.Module):
                 weight_decay=0.0,
             ),  # higher beta1 for x0
         ]
+        if gate_params:
+            param_groups.append(
+                dict(
+                    kind="adamw",
+                    params=gate_params,
+                    lr=matrix_lr * 0.25,
+                    betas=(0.8, 0.95),
+                    eps=1e-10,
+                    weight_decay=0.0,
+                )
+            )
+
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -606,16 +457,22 @@ class GPT(nn.Module):
         logits = self.lm_head(
             x
         )  # (B, T, V') <- very big tensor, large amount of memory
-        logits = logits[..., : self.config.vocab_size]  # (B, T, V)  # slice to remove padding
-        logits = logits.float()  # (B, T, V)  # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap)  # (B, T, V)  # squash the logits
+        logits = logits[
+            ..., : self.config.vocab_size
+        ]  # (B, T, V)  # slice to remove padding
+        logits = (
+            logits.float()
+        )  # (B, T, V)  # switch to fp32 for logit softcap and loss computation
+        logits = softcap * torch.tanh(
+            logits / softcap
+        )  # (B, T, V)  # squash the logits
 
         if targets is not None:
             # training: given the targets, compute and return the loss
             # TODO experiment with chunked cross-entropy?
             loss = F.cross_entropy(
                 logits.view(-1, logits.size(-1)),  # (B*T, V)
-                targets.view(-1),                  # (B*T,)
+                targets.view(-1),  # (B*T,)
                 ignore_index=-1,
                 reduction=loss_reduction,
             )  # scalar
@@ -646,19 +503,23 @@ class GPT(nn.Module):
         if temperature > 0:
             rng = torch.Generator(device=device)
             rng.manual_seed(seed)
-        ids = torch.tensor([tokens], dtype=torch.long, device=device)  # (1, T)  # add batch dim
+        ids = torch.tensor(
+            [tokens], dtype=torch.long, device=device
+        )  # (1, T)  # add batch dim
         for _ in range(max_tokens):
             logits = self.forward(ids)  # (1, T, V)
             logits = logits[:, -1, :]  # (1, V)
             if top_k is not None and top_k > 0:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))  # v: (1, top_k)
-                logits[logits < v[:, [-1]]] = -float("Inf")              # (1, V)  in-place mask
+                logits[logits < v[:, [-1]]] = -float("Inf")  # (1, V)  in-place mask
             if temperature > 0:
-                logits = logits / temperature          # (1, V)
-                probs = F.softmax(logits, dim=-1)      # (1, V)
-                next_ids = torch.multinomial(probs, num_samples=1, generator=rng)  # (1, 1)
+                logits = logits / temperature  # (1, V)
+                probs = F.softmax(logits, dim=-1)  # (1, V)
+                next_ids = torch.multinomial(
+                    probs, num_samples=1, generator=rng
+                )  # (1, 1)
             else:
                 next_ids = torch.argmax(logits, dim=-1, keepdim=True)  # (1, 1)
-            ids = torch.cat((ids, next_ids), dim=1)   # (1, T+1)  grows each iteration
+            ids = torch.cat((ids, next_ids), dim=1)  # (1, T+1)  grows each iteration
             token = next_ids.item()
             yield token

@@ -71,10 +71,18 @@ logger = logging.getLogger(__name__)
 
 def get_base_dir():
     """
-    Return the directory for all nanochat artifacts (tokenizer, data, checkpoints, report).
+    Return the directory for reusable nanochat artifacts (tokenizer, data, checkpoints).
     Priority: 1) NANOCHAT_BASE_DIR env var, 2) repo/files if running from repo, 3) ~/.cache/nanochat.
     """
     return os.environ.get("NANOCHAT_BASE_DIR", os.path.join(find_project_root(), "files"))
+
+
+def get_output_dir():
+    """
+    Return the directory for run outputs (reports, eval CSVs, etc.).
+    Priority: 1) NANOCHAT_OUTPUT_DIR env var, 2) base_dir/output.
+    """
+    return os.environ.get("NANOCHAT_OUTPUT_DIR", os.path.join(get_base_dir(), "output"))
 
 
 def get_data_dir():
@@ -228,8 +236,8 @@ def compute_cleanup():
     if is_ddp_initialized():
         dist.destroy_process_group()
 
-class DummyWandb:
-    """Useful if we wish to not use wandb but have all the same signatures"""
+class DummyLogger:
+    """No-op logger with the same basic log/finish interface."""
     def __init__(self):
         pass
     def log(self, *args, **kwargs):

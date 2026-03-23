@@ -31,13 +31,13 @@ import tempfile
 import argparse
 import torch
 
-from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
+from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, get_output_dir, autodetect_device_type, download_file_with_lock
 from nanochat.tokenizer import HuggingFaceTokenizer, get_token_bytes
-from nanochat.checkpoint_manager import load_model
-from nanochat.core_eval import evaluate_task
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
-from nanochat.loss_eval import evaluate_bpb
-from nanochat.engine import Engine
+from nanochat.train.checkpoint_manager import load_model
+from nanochat.eval.core_eval import evaluate_task
+from nanochat.data.dataloader import tokenizing_distributed_data_loader_bos_bestfit
+from nanochat.eval.loss_eval import evaluate_bpb
+from nanochat.train.engine import Engine
 
 # -----------------------------------------------------------------------------
 # HuggingFace loading utilities
@@ -284,8 +284,8 @@ def main():
 
         # Write CSV output
         if ddp_rank == 0:
-            base_dir = get_base_dir()
-            output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
+            output_dir = get_output_dir()
+            output_csv_path = os.path.join(output_dir, "base_eval", f"{model_slug}.csv")
             os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
             with open(output_csv_path, 'w', encoding='utf-8', newline='') as f:
                 f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")
@@ -298,7 +298,7 @@ def main():
             print0(f"CORE metric: {core_results['core_metric']:.4f}")
 
     # --- Log to report ---
-    from nanochat.report import get_report
+    from nanochat.eval.report import get_report
     report_data = [{"model": model_name}]
 
     if core_results:

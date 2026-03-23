@@ -10,6 +10,7 @@ eval_bundle/
 
 # Local setup
 CLAUDE.md
-wandb/
 
 files/base_data_climbmix*
+files/base_checkpoints*
+files/output*

@@ -82,6 +82,7 @@ def get_system_info():
     # User and environment
     info['user'] = os.environ.get('USER', 'unknown')
     info['nanochat_base_dir'] = os.environ.get('NANOCHAT_BASE_DIR', 'out')
+    info['nanochat_output_dir'] = os.environ.get('NANOCHAT_OUTPUT_DIR', os.path.join(info['nanochat_base_dir'], 'output'))
     info['working_dir'] = os.getcwd()
 
     return info
@@ -363,9 +364,13 @@ class Report:
                 out_file.write(f"Total wall clock time: {hours}h{minutes}m\n")
             else:
                 out_file.write("Total wall clock time: unknown\n")
-        # also cp the report.md file to current directory
-        print(f"Copying report.md to current directory for convenience")
-        shutil.copy(report_file, "report.md")
+        # Copy report to output root for convenience, without writing into repo cwd.
+        from nanochat.common import get_output_dir
+        output_dir = get_output_dir()
+        os.makedirs(output_dir, exist_ok=True)
+        output_report = os.path.join(output_dir, "report.md")
+        print(f"Copying report.md to {output_report}")
+        shutil.copy(report_file, output_report)
         return report_file
 
     def reset(self):
@@ -399,10 +404,10 @@ class DummyReport:
 
 def get_report():
     # just for convenience, only rank 0 logs to report
-    from nanochat.common import get_base_dir, get_dist_info
+    from nanochat.common import get_dist_info, get_output_dir
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     if ddp_rank == 0:
-        report_dir = os.path.join(get_base_dir(), "report")
+        report_dir = os.path.join(get_output_dir(), "report")
         return Report(report_dir)
     else:
         return DummyReport()

@@ -20,7 +20,7 @@ if [ -z "$SKIP_SETUP" ]; then
 
     # Tokenizer, download 1000 shards for pretraining
     # (probably this can be reduced but it's tricky to determine the exact right number, TODO).
-    python -m nanochat.dataset -n 1000
+    python -m nanochat.data.dataset -n 1000
     python -m scripts.tok_train --max-chars=2000000000 --vocab-size=32768
 else
     source .venv/bin/activate
@@ -32,8 +32,8 @@ SERIES_NAME="${1:-${SERIES_NAME:-$(date +%b%d | tr '[:upper:]' '[:lower:]')}}"
 DEPTHS=(12 14 16 18 20 22 24 26)
 # Hardware
 NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
-# Logging
-WANDB_RUN="${WANDB_RUN:-${SERIES_NAME}_miniseries}"
+# Optional run label
+RUN_NAME="${RUN_NAME:-${SERIES_NAME}_miniseries}"
 
 RESULTS_DIR="$NANOCHAT_BASE_DIR/${SERIES_NAME}_miniseries_results"
 mkdir -p "$RESULTS_DIR"
@@ -69,7 +69,7 @@ for d in "${DEPTHS[@]}"; do
 
     torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- \
         --depth=$d \
-        --run="${WANDB_RUN}_d${d}" \
+        --run="${RUN_NAME}_d${d}" \
         --model-tag="${TAG}" \
         --core-metric-every=999999 \
         --core-metric-max-per-task=-1 \
